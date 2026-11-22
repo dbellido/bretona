@@ -696,3 +696,5 @@ table.est td,table.est th{padding-inline:4px}
 .outfit-rate{display:flex;gap:8px;flex-wrap:wrap}
 .outfit-fb{display:flex;flex-direction:column;gap:6px}
 .ok-text{color:var(--accent);margin:0}
+.rate-real{color:var(--accent)}
+#sp-add-toallitas{margin-bottom:12px}

@@ -14,12 +14,15 @@ const DIAPER_SIZES = [
 const sizeForWeight = (kg) => DIAPER_SIZES.find((s) => kg >= s.from && kg <= s.to - 1) || DIAPER_SIZES.find((s) => kg <= s.to) || DIAPER_SIZES[DIAPER_SIZES.length - 1];
 
 // Los recambios que nos contaron, con un consumo orientativo para empezar (se cambia en •••).
+// Las toallitas se cuentan por paquetes: los del armario y los abiertos (cambiador, bolso…).
+const TOALLITAS = { name: "Toallitas", unit: "paquetes", daily: 0.15, pack: 1 };
 const STARTERS = [
   { name: "Pañales", unit: "pañales", daily: 7, pack: 0, diaper: true },
   { name: "Esponjas jabonosas", unit: "esponjas", daily: 1, pack: 0 },
   { name: "Bolsas de basura para pañales", unit: "recambios", daily: 0.05, pack: 0 },
   { name: "Gasas", unit: "gasas", daily: 2, pack: 0 },
   { name: "Empapadores", unit: "empapadores", daily: 1, pack: 0 },
+  TOALLITAS,
 ];
 const MARGIN = 3; // días de margen antes de quedarse sin nada
 
@@ -88,22 +91,50 @@ export function onShow() { render(); }
 export function onHouse() { render(); }
 
 /* ---------- Cálculos ---------- */
+// Gasto real por día, calculado con vuestros recuentos: entre dos «Ajustar», lo que había,
+// más lo que llegó, menos lo que queda, entre los días que han pasado (los recuentos recientes pesan más).
+function measured(x) {
+  const log = [...(x.log || [])].sort((a, b) => a.d.localeCompare(b.d) || (a.at || 0) - (b.at || 0));
+  const intervals = [];
+  let last = null, added = 0;
+  for (const e of log) {
+    if (e.t === "a") { if (last) added += e.n; continue; }
+    if (last) {
+      const days = daysBetween(last.d, e.d), used = last.n + added - e.n;
+      if (days >= 2 && used >= 0) intervals.push({ days, used });
+      else if (days < 2) { added += 0; continue; } // dos recuentos el mismo día: se queda el primero como referencia
+    }
+    last = e; added = 0;
+  }
+  const recent = intervals.slice(-4);
+  const days = recent.reduce((s, i) => s + i.days, 0);
+  if (days < 3) return null;
+  return { rate: recent.reduce((s, i) => s + i.used, 0) / days, days, counts: recent.length + 1 };
+}
+// Consumo que se usa para las cuentas: el real si ya se puede calcular, si no vuestra estimación.
+const rateOf = (x) => measured(x)?.rate ?? (Number(x.daily) || 0);
+const isPacks = (x) => /paquete/i.test(x.unit || "");
+
 // Lo que se ha gastado desde la última vez que se contó: primero de lo abierto, luego del armario.
+// Se devuelven los valores sin redondear (para guardarlos) y redondeados (para mostrarlos).
 function now(x) {
-  const used = Math.max(0, (Number(x.daily) || 0) * Math.max(0, daysBetween(x.countedOn || ymd(), ymd())));
+  const rate = rateOf(x);
+  const used = Math.max(0, rate * Math.max(0, daysBetween(x.countedOn || ymd(), ymd())));
   let inUse = Number(x.inUse) || 0, stock = Number(x.stock) || 0;
   const fromInUse = Math.min(inUse, used); inUse -= fromInUse;
   stock = Math.max(0, stock - (used - fromInUse));
   const total = inUse + stock;
-  const days = x.daily ? total / x.daily : Infinity;
+  const days = rate ? total / rate : Infinity;
   const untilNext = x.sub && x.next ? Math.max(0, daysBetween(ymd(), x.next)) : null;
   // Si hay suscripción, tiene que llegar hasta el próximo pedido; si no, avisamos con una semana.
   const need = untilNext != null ? untilNext + MARGIN : 7;
-  const status = x.counted === false ? "unset" : !x.daily ? "ok" : days < need - MARGIN || days < 2 ? "now" : days < need + 4 ? "soon" : "ok";
-  return { inUse: Math.round(inUse), stock: Math.round(stock), total: Math.round(total), days, untilNext, status };
+  const status = x.counted === false ? "unset" : !rate ? "ok" : days < need - MARGIN || days < 2 ? "now" : days < need + 4 ? "soon" : "ok";
+  const r = (v) => (isPacks(x) ? Math.round(v * 10) / 10 : Math.round(v));
+  return { inUse: r(inUse), stock: r(stock), total: r(total), rawInUse: inUse, rawStock: stock, days, untilNext, status, rate };
 }
 export const urgentCount = () => list.filter((x) => now(x).status === "now").length;
-const fmtQty = (n, unit) => `${Math.round(n).toLocaleString("es-ES")} ${unit || ""}`.trim();
+const fmtQty = (n, unit) => `${(Math.round(n * 10) / 10).toLocaleString("es-ES", { maximumFractionDigits: 1 })} ${unit || ""}`.trim();
+const fmtRate = (v) => v.toLocaleString("es-ES", { maximumFractionDigits: v < 1 ? 2 : 1 });
 const fmtDays = (d) => (d === Infinity ? "" : d < 1 ? "se acaban hoy" : d < 14 ? `para ${Math.floor(d)} ${Math.floor(d) === 1 ? "día" : "días"}` : `para unas ${Math.round(d / 7)} semanas`);
 
 /* ---------- Pañales: talla por el peso ---------- */
@@ -127,11 +158,17 @@ function diaperHtml(x) {
 }
 
 /* ---------- Pintar ---------- */
+function rateHtml(x) {
+  const m = measured(x), unit = x.unit || "";
+  const per = (v) => (v < 1 && v > 0 ? `1 cada ${Math.round(1 / v)} días` : `~${fmtRate(v)} ${unit} al día`);
+  if (m) return `<span class="small-print rate-real"><b>Gasto real: ${per(m.rate)}</b> · según ${m.counts} recuentos en ${m.days} días${x.daily ? ` · vuestra estimación: ${per(Number(x.daily))}` : ""}</span>`;
+  return x.daily ? `<span class="small-print muted">Se gastan ${per(Number(x.daily))} (estimación). Con dos recuentos en «Ajustar», separados unos días, calcularé el gasto real.</span>` : "";
+}
 function cardHtml(x) {
   const n = now(x);
   const arrived = x.sub && x.next && x.next <= ymd();
   const coverPct = n.untilNext != null && n.days !== Infinity ? Math.min(100, (n.days / Math.max(1, n.untilNext + MARGIN)) * 100) : null;
-  const packs = x.pack ? ` · ${(n.stock / x.pack).toLocaleString("es-ES", { maximumFractionDigits: 1 })} paquetes` : "";
+  const packs = x.pack > 1 ? ` · ${(n.stock / x.pack).toLocaleString("es-ES", { maximumFractionDigits: 1 })} paquetes` : "";
   const link = safeUrl(x.link);
   return `<li class="supply st-${n.status}" data-id="${esc(x.id)}">
     <div class="sp-head">
@@ -143,7 +180,8 @@ function cardHtml(x) {
       ${n.status === "unset" ? `<span class="muted small-print">Pulsa «Ajustar» y pon cuántos tenéis</span>` : n.days !== Infinity ? `<span class="muted"><b>${fmtDays(n.days)}</b></span>` : `<span class="muted small-print">Pon cuántos se gastan al día en •••</span>`}
     </div>
     ${coverPct != null ? `<div class="sp-bar" role="img" aria-label="Cubre el ${Math.round(coverPct)}% hasta el próximo pedido"><span style="width:${coverPct}%"></span></div>` : ""}
-    <span class="small-print muted">En el armario: <b>${fmtQty(n.stock, "")}</b>${packs} · En uso: <b>${fmtQty(n.inUse, "")}</b>${x.daily ? ` · se gastan ~${String(x.daily).replace(".", ",")} al día` : ""}</span>
+    <span class="small-print muted">En el armario: <b>${fmtQty(n.stock, "")}</b>${packs} · ${isPacks(x) ? "Abiertos" : "En uso"}: <b>${fmtQty(n.inUse, "")}</b></span>
+    ${rateHtml(x)}
     ${x.sub ? `<span class="small-print">${x.store ? esc(x.store) + " · " : ""}cada ${x.every} ${x.every === 1 ? "semana" : "semanas"}${x.qty ? ` · ${fmtQty(x.qty, x.unit)}` : ""}${x.next ? ` · próximo pedido <b>${esc(fmtDay(x.next))}</b>` : ""}${link ? ` · <a href="${esc(link)}" target="_blank" rel="noopener">Gestionar</a>` : ""}</span>` : ""}
     ${x.diaper ? diaperHtml(x) : ""}
     ${arrived ? `<div class="sp-arrived"><span>¿Ha llegado el pedido del ${esc(fmtDay(x.next))}${x.qty ? ` (${fmtQty(x.qty, x.unit)})` : ""}?</span>
@@ -165,24 +203,32 @@ function render() {
   root.innerHTML = `
     <div class="view-head"><h1>Recambios</h1><button class="btn" id="sp-new">Añadir</button></div>
     ${urgent.length ? `<p class="sp-alert"><b>Hay que pedir:</b> ${urgent.map((x) => esc(x.name.toLowerCase())).join(", ")}.</p>` : ""}
+    ${list.length && !list.some((x) => /toallita/i.test(x.name)) ? `<button class="btn ghost small" id="sp-add-toallitas">+ Toallitas (por paquetes)</button>` : ""}
     ${list.length ? `<ul class="supplies">${list.map(cardHtml).join("")}</ul>`
       : `<div class="empty"><strong>Sin recambios todavía</strong>Apunta lo que se va gastando (pañales, esponjas, bolsas, gasas, empapadores…) y te avisaré antes de que se acabe.
-        <div style="margin-top:12px"><button class="btn" id="sp-starters">Empezar con pañales, esponjas, bolsas, gasas y empapadores</button></div></div>`}
+        <div style="margin-top:12px"><button class="btn" id="sp-starters">Empezar con pañales, toallitas, esponjas, bolsas, gasas y empapadores</button></div></div>`}
     <p class="muted small-print">La app descuenta sola lo que se gasta cada día. Si no cuadra con lo que hay, pulsa «Ajustar».</p>`;
 }
 
 /* ---------- Eventos ---------- */
 const find = (id) => list.find((x) => x.id === id);
 // Guarda lo que hay ahora mismo (lo descontado se consolida) más el cambio indicado.
+// Apunta en el historial un recuento ("c", lo que hay) o una llegada ("a", lo que llega).
+const withLog = (x, t, n) => ({ log: [...(x.log || []), { d: ymd(), t, n: Math.round(n * 100) / 100, at: Date.now() }].slice(-40) });
 function save(x, change, msg) {
   const n = now(x);
-  ctx.F.updateDoc(subDoc("supplies", x.id), { stock: n.stock, inUse: n.inUse, countedOn: ymd(), ...change(n) })
+  ctx.F.updateDoc(subDoc("supplies", x.id), { stock: n.rawStock, inUse: n.rawInUse, countedOn: ymd(), ...change(n) })
     .then(() => msg && toast(msg)).catch(failed);
 }
 document.addEventListener("click", async (e) => {
   if (!e.target.closest("#view-recambios")) return;
   const q = (s) => e.target.closest(s);
   if (q("#sp-new")) return openSupply(null);
+  if (q("#sp-add-toallitas")) {
+    ctx.F.addDoc(sub("supplies"), { ...TOALLITAS, order: 1.5, stock: 0, inUse: 0, countedOn: ymd(), counted: false, sub: false, createdAt: Date.now(), by: ctx.uid })
+      .then(() => toast("Toallitas añadidas: pulsa «Ajustar» y pon cuántos paquetes tenéis")).catch(failed);
+    return;
+  }
   if (q("#sp-starters")) {
     const b = ctx.F.writeBatch(ctx.fs);
     STARTERS.forEach((s, i) => b.set(ctx.F.doc(sub("supplies")), { ...s, order: i, stock: 0, inUse: 0, countedOn: ymd(), counted: false, sub: false, createdAt: Date.now(), by: ctx.uid }));
@@ -194,11 +240,11 @@ document.addEventListener("click", async (e) => {
   if (q("[data-adjust]")) return openAdjust(find(id("[data-adjust]")));
   if (q("[data-open]")) {
     const x = find(id("[data-open]"));
-    return save(x, (n) => ({ stock: Math.max(0, n.stock - x.pack), inUse: n.inUse + Math.min(x.pack, n.stock) }), `Abierto un paquete de ${x.pack}`);
+    return save(x, (n) => ({ stock: Math.max(0, n.rawStock - x.pack), inUse: n.rawInUse + Math.min(x.pack, n.rawStock) }), x.pack > 1 ? `Abierto un paquete de ${x.pack}` : "Abierto un paquete");
   }
   if (q("[data-arrived]")) {
     const x = find(id("[data-arrived]"));
-    return save(x, (n) => ({ counted: true, stock: n.stock + (Number(x.qty) || 0), next: addDays(x.next, (x.every || 4) * 7) }), `Sumados ${fmtQty(x.qty || 0, x.unit)} al armario`);
+    return save(x, (n) => ({ ...withLog(x, "a", Number(x.qty) || 0), counted: true, stock: n.rawStock + (Number(x.qty) || 0), next: addDays(x.next, (x.every || 4) * 7) }), `Sumados ${fmtQty(x.qty || 0, x.unit)} al armario`);
   }
   if (q("[data-notyet]")) {
     const x = find(id("[data-notyet]"));
@@ -265,6 +311,7 @@ function openAdjust(x, add = false) {
   $("aj-title").textContent = add ? `¿Cuántos ${x.unit || "han llegado"}?` : `¿Cuántos ${x.unit || x.name.toLowerCase()} hay?`;
   $("aj-stock").value = add ? "" : n.stock; $("aj-inuse").value = add ? 0 : n.inUse;
   $("aj-inuse").closest(".field").hidden = add;
+  $("aj-inuse").previousElementSibling.textContent = isPacks(x) ? "Abiertos (cambiador, bolso…)" : "En uso (abiertos)";
   $("aj-stock").previousElementSibling.textContent = add ? "Han llegado (se suman al armario)" : "En el armario (sin abrir)";
   $("dlg-adjust").showModal();
 }
@@ -272,6 +319,7 @@ $("aj-form").addEventListener("submit", (e) => {
   if (e.submitter?.value !== "save") return;
   const x = find(adjustingId); if (!x) return;
   const stock = Math.max(0, Math.round(Number($("aj-stock").value) || 0)), inUse = Math.max(0, Math.round(Number($("aj-inuse").value) || 0));
-  if (adjustAdd) save(x, (n) => ({ stock: n.stock + stock, counted: true }), `Sumados ${fmtQty(stock, x.unit)} al armario`);
-  else ctx.F.updateDoc(subDoc("supplies", x.id), { stock, inUse, countedOn: ymd(), counted: true }).then(() => toast("Guardado")).catch(failed);
+  if (adjustAdd) save(x, (n) => ({ ...withLog(x, "a", stock), stock: n.rawStock + stock, counted: true }), `Sumados ${fmtQty(stock, x.unit)} al armario`);
+  else ctx.F.updateDoc(subDoc("supplies", x.id), { stock, inUse, countedOn: ymd(), counted: true, ...withLog(x, "c", stock + inUse) })
+    .then(() => { const m = measured({ ...x, log: withLog(x, "c", stock + inUse).log }); toast(m ? `Guardado. Gasto real: ~${fmtRate(m.rate)} ${x.unit || ""} al día` : "Guardado"); }).catch(failed);
 });

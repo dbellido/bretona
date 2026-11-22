@@ -2,13 +2,16 @@
 import { ctx, $, esc, toast, failed, sub, subDoc, houseRef, ymd, addDays, parseYmd, daysBetween, fmtDay, fmtDayLong, fmtDate, relDay, calLink } from "./core.js";
 
 let bags = [], unsub = null;
-let editingId = null, showUsed = false;
+let editingId = null, showUsed = false, showAllSessions = false;
 
 // Pautas habituales de conservación de leche materna.
 const LIFE = { nevera: 4, congelador: 182 }; // días (congelador: 6 meses)
 const WD = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
 // Plan: desde esta semana hasta la vuelta al trabajo (4 de enero), para llegar con reserva para 15 jornadas.
-const DEFAULT_PLAN = { start: "2026-11-09", workStart: "2027-01-04", weekdays: [1, 3, 5], reserveDays: [5], time: "10:00", mlPerSession: 150, bottles: 3, mlBottle: 150, goalDays: 15 };
+// Después de la vuelta se sigue extrayendo (por defecto lunes, miércoles y viernes, todo a la reserva)
+// hasta afterUntil; afterUse = ml al día que se gastan de la reserva tras la vuelta (si se usa).
+const DEFAULT_PLAN = { start: "2026-11-09", workStart: "2027-01-04", weekdays: [1, 3, 5], reserveDays: [5], time: "10:00", mlPerSession: 150, bottles: 3, mlBottle: 150, goalDays: 15,
+  afterDays: [1, 3, 5], afterUntil: "2027-07-07", afterUse: 0 };
 const plan = () => {
   const p = { ...DEFAULT_PLAN, ...(ctx.house?.milkPlan2 || {}) };
   p.dailyNeed = p.bottles * p.mlBottle; // ml en una jornada laborable
@@ -60,6 +63,13 @@ document.body.insertAdjacentHTML("beforeend", `
       <label class="field"><span>ml por extracción (aprox.)</span><input id="mp2-ml" type="number" min="10" max="1000" step="10"></label>
       <label class="field" style="flex:0 0 110px"><span>Hora</span><input id="mp2-time" type="time"></label>
     </div>
+    <fieldset class="days-pick"><legend>Después de la vuelta, se sigue extrayendo (a la reserva) los</legend>
+      ${[1, 2, 3, 4, 5, 6, 0].map((d) => `<label><input type="checkbox" value="${d}" name="mp2-ad"> ${WD[d].slice(0, 3)}</label>`).join("")}
+    </fieldset>
+    <div class="row">
+      <label class="field"><span>…hasta el</span><input id="mp2-until" type="date"></label>
+      <label class="field"><span>Se gasta de la reserva (ml/día)</span><input id="mp2-use" type="number" min="0" max="2000" step="10" placeholder="0"></label>
+    </div>
     <p class="muted small-print">Lo que tiene que cubrir la reserva desde la vuelta al trabajo:</p>
     <div class="row">
       <label class="field"><span>Biberones por jornada</span><input id="mp2-bottles" type="number" min="1" max="8"></label>
@@ -91,7 +101,22 @@ function sessions() {
     if (!p.weekdays.includes(wd)) continue;
     out.push({ date, purpose: p.reserveDays.includes(wd) ? "congelador" : "nevera" });
   }
+  // Después de la vuelta al trabajo: se sigue extrayendo y todo va a la reserva.
+  const m = Math.min(Math.max(daysBetween(p.workStart, p.afterUntil), 0), 400);
+  for (let i = 0; i < m; i++) {
+    const date = addDays(p.workStart, i);
+    if (p.afterDays.includes(parseYmd(date).getDay())) out.push({ date, purpose: "congelador", after: true });
+  }
   return out;
+}
+// Reserva prevista en una fecha: las bolsas congeladas que aún no habrán caducado, más las
+// extracciones de reserva que faltan hasta esa fecha, menos lo que se gaste de la reserva tras la vuelta.
+function reserveAt(date, frozen, pending) {
+  const p = plan(), today = ymd();
+  const have = frozen.filter((b) => expiry(b) >= date).reduce((s, b) => s + (b.ml || 0), 0);
+  const plannedMl = pending.filter((x) => x.date <= date && addDays(x.date, LIFE.congelador) >= date).length * p.mlPerSession;
+  const usedDays = Math.max(0, daysBetween(today > p.workStart ? today : p.workStart, date));
+  return Math.max(0, have + plannedMl - (p.afterUse || 0) * usedDays);
 }
 
 function render() {
@@ -112,7 +137,8 @@ function render() {
   const ss = sessions();
   const doneOn = (s) => bags.some((b) => b.date === s.date);
   const future = ss.filter((s) => s.date >= today && !doneOn(s));
-  const projected = reserve + future.filter((s) => s.purpose === "congelador").length * p.mlPerSession;
+  const pendingReserve = future.filter((s) => s.purpose === "congelador");
+  const projected = reserveAt(p.workStart, frozen, pendingReserve); // incluye la extracción del mismo día de la vuelta, como la tabla
   const daysLeft = Math.max(0, daysBetween(today, p.workStart));
   const weeksLeft = daysLeft / 7;
   const missing = Math.max(0, goalMl - projected);
@@ -120,6 +146,14 @@ function render() {
   const needPerWeek = weeksLeft > 0 ? Math.ceil((goalMl - reserve) / p.mlPerSession / weeksLeft) : 0;
   const reservePerWeek = p.reserveDays.filter((d) => p.weekdays.includes(d)).length;
   const next = future[0];
+  // Previsión tras la vuelta: el día de la vuelta y el día 1 de cada mes hasta que se deje de extraer.
+  const afterRows = [];
+  if (p.afterUntil > p.workStart) {
+    afterRows.push(p.workStart);
+    const d = parseYmd(p.workStart); d.setDate(1); d.setMonth(d.getMonth() + 1);
+    for (let i = 0; i < 14 && ymd(d) <= p.afterUntil; i++) { afterRows.push(ymd(d)); d.setMonth(d.getMonth() + 1); }
+  }
+  const afterPerWeek = p.afterDays.length;
 
   const bagHtml = (b, first) => {
     const left = daysBetween(today, expiry(b));
@@ -177,18 +211,29 @@ function render() {
     ${gone.length ? `<section class="panel"><h2>Caducadas <span class="n">${gone.length}</span></h2><ul class="bags">${gone.map((b) => bagHtml(b, false)).join("")}</ul>
       <p class="muted small-print">No cuentan en la reserva. Bórralas desde ••• cuando las tiréis.</p></section>` : ""}
 
+    ${afterRows.length ? `<section class="panel">
+      <div class="panel-head"><h2>Después de la vuelta al trabajo</h2><button class="link small" id="mk-plan3">Cambiar</button></div>
+      <p class="muted small-print">${afterPerWeek ? `Se sigue extrayendo ${afterPerWeek} ${afterPerWeek === 1 ? "vez" : "veces"} por semana (${p.afterDays.slice().sort((a, b) => ((a + 6) % 7) - ((b + 6) % 7)).map((d) => WD[d].toLowerCase()).join(", ")}), unos ${ml(afterPerWeek * p.mlPerSession)} a la semana para la reserva, hasta el ${esc(fmtDate(p.afterUntil))}.` : "Después de la vuelta no hay extracciones previstas."}
+        ${p.afterUse ? ` Se gastan unos ${ml(p.afterUse)} al día de la reserva.` : " Se supone que la reserva no se toca salvo que rechace la fórmula."} La leche congelada caduca a los 6 meses y ya está descontada.</p>
+      <div class="table-wrap"><table class="est">
+        <thead><tr><th>Fecha</th><th>Reserva prevista</th><th>Cubre</th></tr></thead>
+        <tbody>${afterRows.map((d) => { const v = reserveAt(d, frozen, pendingReserve); return `<tr><td>${esc(fmtDay(d))}</td><td>${ml(v)}</td><td>${dec(p.dailyNeed ? v / p.dailyNeed : 0)} jornadas</td></tr>`; }).join("")}</tbody>
+      </table></div>
+    </section>` : ""}
+
     <section class="panel">
       <div class="panel-head"><h2>Plan de extracción</h2><button class="link small" id="mk-plan">Cambiar plan</button></div>
       <p class="muted small-print">${esc(fmtDate(p.start))} – ${esc(fmtDate(addDays(p.workStart, -1)))} · ${p.weekdays.slice().sort((a, b) => ((a + 6) % 7) - ((b + 6) % 7)).map((d) => WD[d].toLowerCase() + (p.reserveDays.includes(d) ? " (reserva)" : "")).join(", ")} · ${ss.filter((s) => s.purpose === "nevera").length} para consumir y ${ss.filter((s) => s.purpose === "congelador").length} para la reserva</p>
-      <ul class="sessions">${ss.filter((s) => s.date >= addDays(today, -7)).map((s) => {
+      <ul class="sessions">${ss.filter((s) => s.date >= addDays(today, -7) && (showAllSessions || s.date <= addDays(today, 28))).map((s) => {
         const done = doneOn(s), past = s.date < today;
         return `<li class="session ${done ? "done" : past ? "missed" : s.date === today ? "today" : ""}">
           <span class="ss-date">${esc(fmtDay(s.date))}</span>
-          <span class="ss-type ${s.purpose}">${s.purpose === "congelador" ? "Reserva" : "Consumo"}</span>
+          <span class="ss-type ${s.purpose}">${s.purpose === "congelador" ? "Reserva" : "Consumo"}${s.after ? " · tras la vuelta" : ""}</span>
           <span class="ss-state">${done ? "✓ Hecha" : past ? "Sin registrar" : s.date === today ? "Hoy" : `<a href="${esc(calLink({ title: "Extracción de leche · " + (s.purpose === "congelador" ? "reserva" : "consumo"), date: s.date, time: p.time, minutes: 30 }))}" target="_blank" rel="noopener">Al calendario</a>`}</span>
           ${done ? "" : `<button class="link small" data-reg="${s.date}" data-purpose="${s.purpose}">Registrar</button>`}
         </li>`;
       }).join("")}</ul>
+      ${ss.some((s) => s.date > addDays(today, 28)) ? `<button class="link small" id="mk-allsess">${showAllSessions ? "Ver solo las próximas 4 semanas" : `Ver todas (hasta el ${esc(fmtDate(ss[ss.length - 1].date))})`}</button>` : ""}
     </section>
 
     ${used.length ? `<button class="link small" id="mk-used">${showUsed ? "Ocultar" : "Ver"} las ya usadas (${used.length})</button>
@@ -200,7 +245,8 @@ document.addEventListener("click", (e) => {
   if (!e.target.closest("#view-leche")) return;
   const q = (s) => e.target.closest(s);
   if (q("#mk-new")) return openBag(null, {});
-  if (q("#mk-plan") || q("#mk-plan2")) return openPlan();
+  if (q("#mk-plan") || q("#mk-plan2") || q("#mk-plan3")) return openPlan();
+  if (q("#mk-allsess")) { showAllSessions = !showAllSessions; render(); return; }
   if (q("#mk-used")) { showUsed = !showUsed; render(); return; }
   if (q("[data-reg]")) { const b = q("[data-reg]"); return openBag(null, { date: b.dataset.reg, place: b.dataset.purpose }); }
   if (q("[data-use]")) {
@@ -248,6 +294,8 @@ function openPlan() {
   $("mp2-bottles").value = p.bottles; $("mp2-mlb").value = p.mlBottle; $("mp2-goal").value = p.goalDays;
   document.querySelectorAll('input[name="mp2-wd"]').forEach((c) => (c.checked = p.weekdays.includes(Number(c.value))));
   document.querySelectorAll('input[name="mp2-rd"]').forEach((c) => (c.checked = p.reserveDays.includes(Number(c.value))));
+  document.querySelectorAll('input[name="mp2-ad"]').forEach((c) => (c.checked = p.afterDays.includes(Number(c.value))));
+  $("mp2-until").value = p.afterUntil; $("mp2-use").value = p.afterUse || "";
   $("dlg-milkplan").showModal();
 }
 // Marcar un día como de reserva lo añade también a los días de extracción.
@@ -265,5 +313,6 @@ $("mp2-form").addEventListener("submit", (e) => {
   ctx.F.updateDoc(houseRef(), { milkPlan2: {
     start: $("mp2-start").value, workStart: $("mp2-work").value, weekdays, reserveDays, time: $("mp2-time").value || "10:00",
     mlPerSession: n("mp2-ml", 150, 10, 1000), bottles: n("mp2-bottles", 3, 1, 8), mlBottle: n("mp2-mlb", 150, 30, 300), goalDays: n("mp2-goal", 15, 1, 120),
+    afterDays: pick("mp2-ad"), afterUntil: $("mp2-until").value || DEFAULT_PLAN.afterUntil, afterUse: Math.max(0, Number($("mp2-use").value) || 0),
   } }).then(() => toast("Plan guardado")).catch(failed);
 });
