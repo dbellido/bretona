@@ -3,6 +3,7 @@
 
 const ID_CALENDARIO = 'PEGA_AQUI_EL_ID_DEL_CALENDARIO';
 const CLAVE = 'PEGA_AQUI_LA_CLAVE';   // la misma que pongas en BRETONA (Calendario → Lectura del calendario)
+const CLAVE_AEMET = 'PEGA_AQUI_LA_CLAVE_DE_AEMET';   // la que te manda AEMET por correo (para la pestaña Tiempo)
 
 // Correos de alertas que se leen (de los últimos 45 días).
 const BUSQUEDA_PISOS = 'from:(idealista.com OR fotocasa.es OR yaencontre.com) newer_than:45d';
@@ -22,6 +23,8 @@ function doGet(e) {
   const tipo = p.tipo;
   if (tipo === 'reservas') return salida(reservas());
   if (tipo === 'borrar') return salida(borrar(p.ids || ''));
+  if (tipo === 'tiempo') return salida(tiempo(p.mun || '28079'));
+  if (tipo === 'municipios') return salida(municipios(p.q || ''));
   if (tipo === 'pisos') return salida(pisos(p.releer === '1'));
   if (tipo === 'ruta') return salida(ruta(p.origen || '', p.hora || '08:30'));
   return salida(calendario());
@@ -177,6 +180,49 @@ function borrar(ids) {
   return { borrados: n };
 }
 
+/* ---------- Tiempo (AEMET) ---------- */
+// AEMET responde con una dirección donde están los datos; hay que pedirla en un segundo paso.
+function aemet(ruta) {
+  if (!CLAVE_AEMET || CLAVE_AEMET.indexOf('PEGA_AQUI') === 0) throw new Error('falta la clave de AEMET');
+  const r = UrlFetchApp.fetch('https://opendata.aemet.es/opendata/api/' + ruta + '?api_key=' + encodeURIComponent(CLAVE_AEMET), { muteHttpExceptions: true });
+  let j;
+  try { j = JSON.parse(r.getContentText()); } catch (e) { throw new Error('AEMET no responde (' + r.getResponseCode() + ')'); }
+  if (j.estado !== 200 || !j.datos) throw new Error('AEMET: ' + (j.descripcion || j.estado));
+  const d = UrlFetchApp.fetch(j.datos, { muteHttpExceptions: true });
+  return JSON.parse(d.getContentText('ISO-8859-15'));
+}
+function tiempo(mun) {
+  mun = String(mun).replace(/\D/g, '').slice(0, 5) || '28079';
+  const cache = CacheService.getScriptCache();
+  const guardado = cache.get('tiempo:' + mun);
+  if (guardado) return JSON.parse(guardado);
+  try {
+    const horaria = aemet('prediccion/especifica/municipio/horaria/' + mun)[0];
+    const diaria = aemet('prediccion/especifica/municipio/diaria/' + mun)[0];
+    const res = { municipio: horaria.nombre, provincia: horaria.provincia, elaborado: horaria.elaborado, horaria: horaria.prediccion, diaria: diaria.prediccion };
+    try { cache.put('tiempo:' + mun, JSON.stringify(res), 1800); } catch (e) {}
+    return res;
+  } catch (e) {
+    return { error: String(e.message || e) };
+  }
+}
+// Buscar el código de un municipio por su nombre (para la previsión de AEMET).
+function municipios(q) {
+  const norm = (t) => String(t).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const cache = CacheService.getScriptCache();
+  let lista = null;
+  const g = cache.get('municipios');
+  if (g) lista = JSON.parse(g);
+  else {
+    try {
+      lista = aemet('maestro/municipios').map((m) => ({ id: String(m.id).replace(/^id/, ''), nombre: m.nombre }));
+      try { cache.put('municipios', JSON.stringify(lista), 21600); } catch (e) {}
+    } catch (e) { return { error: String(e.message || e) }; }
+  }
+  const nq = norm(q);
+  return { municipios: lista.filter((m) => norm(m.nombre).indexOf(nq) >= 0).slice(0, 15) };
+}
+
 /* ---------- Reservas de viaje (correos) ---------- */
 // Devuelve el texto de los correos de reservas; BRETONA (con Gemini) saca de ahí los vuelos, trenes y hoteles.
 function reservas() {
@@ -253,6 +299,16 @@ function salida(obj) {
 function probar() {
   const r = calendario();
   Logger.log(r.error || ('Calendario OK: ' + r.calendario + ' · ' + r.eventos + ' eventos'));
+}
+function probarTiempo() {
+  CacheService.getScriptCache().remove('tiempo:28079');
+  const r = tiempo('28079');
+  if (r.error) { Logger.log('Error: ' + r.error); return; }
+  const dia = r.horaria.dia[0];
+  Logger.log('OK: ' + r.municipio + ' · elaborado ' + r.elaborado + ' · ' + r.horaria.dia.length + ' días por horas, ' + r.diaria.dia.length + ' días en la diaria');
+  Logger.log('Precipitación hoy: ' + JSON.stringify(dia.precipitacion).slice(0, 300));
+  Logger.log('Prob. de lluvia hoy: ' + JSON.stringify(dia.probPrecipitacion).slice(0, 300));
+  Logger.log('Viento y rachas hoy: ' + JSON.stringify(dia.vientoAndRachaMax).slice(0, 300));
 }
 function probarReservas() {
   const r = reservas();

@@ -17,8 +17,9 @@ import * as leche from "./leche.js";
 import * as crecimiento from "./crecimiento.js";
 import * as ropa from "./ropa.js";
 import * as recambios from "./recambios.js";
+import * as tiempo from "./tiempo.js";
 
-const MODULES = [gastos, viajes, calendario, citas, cupones, tareas, pisosM, menuM, leche, crecimiento, ropa, recambios];
+const MODULES = [gastos, viajes, calendario, citas, cupones, tareas, pisosM, menuM, leche, crecimiento, ropa, recambios, tiempo];
 
 /* ---------- Utilidades ---------- */
 function show(screen) {
@@ -26,8 +27,8 @@ function show(screen) {
 }
 
 /* ---------- Pestañas ---------- */
-const VIEWS = { compra: null, tareas, calendario, citas, gastos, viajes, pisos: pisosM, menu: menuM, leche, crecimiento, ropa, recambios };
-const IN_MORE = ["gastos", "viajes", "pisos", "menu", "leche", "crecimiento", "ropa", "recambios"];
+const VIEWS = { compra: null, tareas, calendario, citas, gastos, viajes, pisos: pisosM, menu: menuM, leche, crecimiento, ropa, recambios, tiempo };
+const IN_MORE = ["gastos", "viajes", "pisos", "menu", "leche", "crecimiento", "ropa", "recambios", "tiempo"];
 function route() {
   if (!hid) return;
   let v = location.hash.slice(1);
